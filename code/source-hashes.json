@@ -1,0 +1,42 @@
+{
+  "decode.c": {
+    "stock": "1943cf318b7d9708f92fae0b7d69dbefa402c114331ee8399f53c8113567ab31",
+    "modified": "7f5ed3714bb428ebcd23f2422ed861ca8cac922f81505c833ab4d2356ad3cd31"
+  },
+  "decode.h": {
+    "stock": "9e9d77272b2225081452faf0e09ecd87044be8c1ae2d3c53aef533180b07252e",
+    "modified": "0fa44d360d70f885ed106b440bb24ee05a8faf6360b96ed1b1fb48c45660180f"
+  },
+  "detect-engine-build.c": {
+    "stock": "4635502ff8f25d41fa2334034f4cf3050a617c2665de78fb5fa4b9686ea8fd94",
+    "modified": "6797a9a086c620a9dcea3a6ec9b1a851ce839b1a4bab4272cf3176e36eed9d1d"
+  },
+  "detect.c": {
+    "stock": "4baff877a4c48c9b1668d423eec9b6bb6e5031e5b6faa3e0b8419b3f723086cd",
+    "modified": "7108a78a4121bb4bb4dfba3fd2718f4495ade520b5131d56e98496b8d8f2e831"
+  },
+  "detect.h": {
+    "stock": "05eb84801af661b35c9efb884489316b123ac6aed8ac6239b5869f2f50b1eb5f",
+    "modified": "fcadb0c80ac76a4eef637645b16caa60771c4dd8a3c70a86e7a667fe8517b793"
+  },
+  "packetpool-pcap-window.h": {
+    "stock": null,
+    "modified": "a02ed168b5f7bdd91a8e3aeced3ba512705c70baf9fbf92911c9f2b107b68a34"
+  },
+  "source-pcap-file-helper.c": {
+    "stock": "4a8f60163287cd5b01cf7b7c427b2904ff9a5ef8195bb63679e7a66463345224",
+    "modified": "8b572bee4282dc88b0aa08f5c19a90be0de2160fd0de2912af454df453912430"
+  },
+  "tmqh-flow.c": {
+    "stock": "098832d74558608348b87cc1e3346b621101ba267b329acf3475d45aea9396c5",
+    "modified": "3059c41d8dce228e7ac083af4defdfcffd15ccd1b69784b0f87fa54075f92641"
+  },
+  "tmqh-flow.h": {
+    "stock": "aa2cfff01d1359669b9ed19cc6adeeb8082cee338f39984cd3a8defacb965352",
+    "modified": "775ae23fb8dbe0e8172fe4c92f5fab1518c2b9caade567e348afd867d7400625"
+  },
+  "tmqh-packetpool.c": {
+    "stock": "57778ebfbaecbb5c70a40420f2762ade04950c68eca084db3920dd56f7b1a868",
+    "modified": "42adda105b83f352efdb0a72d2264efcee88292ab1f708731c45eeaf404908f0"
+  }
+}

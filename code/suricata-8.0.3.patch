@@ -1,0 +1,862 @@
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -220,8 +220,20 @@
+ /**
+  * \brief Return a malloced packet.
+  */
++#include "packetpool-pcap-window.h"
++
++static size_t PcapAlertOffset(uint32_t caplen)
++{
++    const size_t mask = _Alignof(PacketAlert) - 1;
++    return (sizeof(Packet) + (size_t)caplen + mask) & ~mask;
++}
++
+ void PacketFree(Packet *p)
+ {
++    if (p->ReleasePacket == PcapFreeInline) {
++        PacketAlertRecycle(p->alerts.alerts, packet_alert_max);
++        p->alerts.alerts = NULL;
++    }
+     PacketDestructor(p);
+     SCFree(p);
+ }
+@@ -294,6 +306,34 @@
+  *
+  *  \retval p packet, NULL on error
+  */
++void PcapFreeInline(Packet *p)
++{
++    PacketFree(p);
++}
++
++/* A burst beyond the reusable pool follows the original lifetime. Allocate
++ * the original full alert capacity next to the packet instead of separately. */
++Packet *PcapGetPacket(uint32_t caplen)
++{
++    Packet *p = PcapPopObject();
++    if (!p) {
++        if (caplen > MAX_PAYLOAD_SIZE)
++            return PacketGetFromAlloc();
++        size_t offset = PcapAlertOffset(caplen);
++        size_t bytes = sizeof(PacketAlert) * (size_t)packet_alert_max;
++        if (offset > SIZE_MAX - bytes)
++            return NULL;
++        p = SCCalloc(1, offset + bytes);
++        if (!p)
++            return PacketGetFromAlloc();
++        SCSpinInit(&p->persistent.tunnel_lock, 0);
++        p->alerts.alerts = (PacketAlert *)((uint8_t *)p + offset);
++        p->ReleasePacket = PcapFreeInline;
++    }
++    PACKET_PROFILING_START(p);
++    return p;
++}
++
+ Packet *PacketGetFromQueueOrAlloc(void)
+ {
+     /* try the pool first */
+@@ -350,7 +390,8 @@
+         // check overflow
+         if (newsize < offset)
+             return -1;
+-        if (newsize <= default_packet_size) {
++        uint32_t capacity = GET_PKT_DIRECT_MAX_SIZE(p);
++        if (newsize <= capacity) {
+             /* data will fit in memory allocated with packet */
+             memcpy(GET_PKT_DIRECT_DATA(p) + offset, data, datalen);
+         } else {
+@@ -361,7 +402,10 @@
+                 return -1;
+             }
+             /* copy initial data */
+-            memcpy(p->ext_pkt, GET_PKT_DIRECT_DATA(p), GET_PKT_DIRECT_MAX_SIZE(p));
++            memcpy(p->ext_pkt, GET_PKT_DIRECT_DATA(p), capacity);
++            /* Preserve the initially zero-filled gap on an offset write. */
++            if (capacity < default_packet_size)
++                memset(p->ext_pkt + capacity, 0, MIN(default_packet_size, MAX_PAYLOAD_SIZE) - capacity);
+             /* copy data as asked */
+             memcpy(p->ext_pkt + offset, data, datalen);
+         }
+--- a/src/decode.h
++++ b/src/decode.h
+@@ -208,7 +208,7 @@
+ #define GET_PKT_LEN(p)             (p)->pktlen
+ #define GET_PKT_DATA(p)            (((p)->ext_pkt == NULL) ? GET_PKT_DIRECT_DATA(p) : (p)->ext_pkt)
+ #define GET_PKT_DIRECT_DATA(p)     (p)->pkt_data
+-#define GET_PKT_DIRECT_MAX_SIZE(p) (default_packet_size)
++#define GET_PKT_DIRECT_MAX_SIZE(p) PacketDirectCapacity(p)
+ 
+ #define SET_PKT_LEN(p, len) do { \
+     (p)->pktlen = (len); \
+@@ -700,6 +700,16 @@
+ /* storage: maximum ip packet size + link header */
+ #define MAX_PAYLOAD_SIZE (IPV6_HEADER_LEN + 65536 + 28)
+ extern uint32_t default_packet_size;
++void PcapFreeInline(Packet *p);
++
++/* For PCAP spill objects the full alert array starts just after the writable
++ * direct payload. All native packets keep Suricata's configured capacity. */
++static inline uint32_t PacketDirectCapacity(const Packet *p)
++{
++    if (p->ReleasePacket == PcapFreeInline)
++        return (uint32_t)((const uint8_t *)p->alerts.alerts - p->pkt_data);
++    return default_packet_size;
++}
+ #define SIZE_OF_PACKET (default_packet_size + sizeof(Packet))
+ 
+ static inline bool PacketIsIPv4(const Packet *p)
+--- a/src/detect-engine-build.c
++++ b/src/detect-engine-build.c
+@@ -2173,6 +2173,90 @@
+     SCReturnInt(0);
+ }
+ 
++/* Compare exactly the immutable signature inputs used by DetectStaticHeader.
++ * Sort a temporary pointer array only: never reorder the execution list. */
++static int HeaderNumber(uint32_t a, uint32_t b)
++{
++    return (a > b) - (a < b);
++}
++
++static int HeaderPorts(const DetectPort *a, const DetectPort *b)
++{
++    while (a && b) {
++        int r = HeaderNumber(a->port, b->port);
++        if (r) return r;
++        r = HeaderNumber(a->port2, b->port2);
++        if (r) return r;
++        a = a->next;
++        b = b->next;
++    }
++    return (a != NULL) - (b != NULL);
++}
++
++static int HeaderRanges(const void *a, size_t na, const void *b, size_t nb, size_t width)
++{
++    if (na != nb) return (na > nb) - (na < nb);
++    return na ? memcmp(a, b, na * width) : 0;
++}
++
++static int CompareHeaders(const void *pa, const void *pb)
++{
++    const Signature *a = *(Signature *const *)pa, *b = *(Signature *const *)pb;
++    const uint32_t mask = SIG_FLAG_SP_ANY | SIG_FLAG_DP_ANY | SIG_FLAG_SRC_ANY | SIG_FLAG_DST_ANY;
++    int r = HeaderNumber(a->flags & mask, b->flags & mask);
++    if (r) return r;
++    r = memcmp(&a->proto, &b->proto, sizeof(a->proto));
++    if (r) return r;
++    if (!(a->flags & SIG_FLAG_SP_ANY) && (r = HeaderPorts(a->sp, b->sp))) return r;
++    if (!(a->flags & SIG_FLAG_DP_ANY) && (r = HeaderPorts(a->dp, b->dp))) return r;
++    if (!(a->flags & SIG_FLAG_SRC_ANY)) {
++        r = HeaderRanges(a->addr_src_match4, a->addr_src_match4_cnt, b->addr_src_match4, b->addr_src_match4_cnt, sizeof(*a->addr_src_match4));
++        if (r) return r;
++    }
++    if (!(a->flags & SIG_FLAG_SRC_ANY)) {
++        r = HeaderRanges(a->addr_src_match6, a->addr_src_match6_cnt, b->addr_src_match6, b->addr_src_match6_cnt, sizeof(*a->addr_src_match6));
++        if (r) return r;
++    }
++    if (!(a->flags & SIG_FLAG_DST_ANY)) {
++        r = HeaderRanges(a->addr_dst_match4, a->addr_dst_match4_cnt, b->addr_dst_match4, b->addr_dst_match4_cnt, sizeof(*a->addr_dst_match4));
++        if (r) return r;
++    }
++    if (!(a->flags & SIG_FLAG_DST_ANY)) {
++        r = HeaderRanges(a->addr_dst_match6, a->addr_dst_match6_cnt, b->addr_dst_match6, b->addr_dst_match6_cnt, sizeof(*a->addr_dst_match6));
++        if (r) return r;
++    }
++
++    return 0;
++}
++
++static void AssignHeaderGroups(DetectEngineCtx *ctx)
++{
++    if (ctx->signum < 2 || EngineModeIsIPS() || EngineModeIsFirewall()) return;
++    Signature **sorted = SCCalloc(ctx->signum, sizeof(*sorted));
++    if (!sorted) return;
++    size_t n = 0;
++    for (Signature *s = ctx->sig_list; s; s = s->next)
++        sorted[n++] = s;
++    qsort(sorted, n, sizeof(*sorted), CompareHeaders);
++    uint32_t group = 0;
++    size_t members = 0;
++    for (size_t i = 0; i < n;) {
++        size_t end = i + 1;
++        while (end < n && CompareHeaders(&sorted[i], &sorted[end]) == 0) end++;
++        if (end - i >= 2) {
++            group++;
++            members += end - i;
++            /* A set bit names exactly one complete immutable predicate. */
++            const uint32_t bit = group <= 32 ? (UINT32_C(1) << (group - 1)) : 0;
++            for (size_t j = i; j < end; j++)
++                sorted[j]->shared_header = bit;
++        }
++        i = end;
++    }
++    SCLogInfo("shared-header groups=%u members=%zu signatures=%zu", group, members, n);
++    SCFree(sorted);
++}
++
+ /**
+  * \brief Convert the signature list into the runtime match structure.
+  *
+@@ -2243,6 +2327,7 @@
+     SCProfilingRuleInitCounters(de_ctx);
+ #endif
+ 
++    AssignHeaderGroups(de_ctx);
+     if (!DetectEngineMultiTenantEnabled()) {
+         VarNameStoreActivate();
+     }
+--- a/src/detect.c
++++ b/src/detect.c
+@@ -77,6 +77,8 @@
+      *  ACTION_ACCEPT means the default policy of accept:hook is applied
+      */
+     const uint8_t default_action;
++    uint32_t seen_headers;
++    uint32_t passed_headers;
+     const SigGroupHead *sgh;
+ } DetectRunScratchpad;
+ 
+@@ -92,7 +94,7 @@
+         DetectEngineThreadCtx *det_ctx, Packet *p, DetectRunScratchpad *scratch);
+ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
+         const DetectEngineCtx *const de_ctx, DetectEngineThreadCtx *const det_ctx, Packet *const p,
+-        Flow *const pflow, const DetectRunScratchpad *scratch);
++        Flow *const pflow, DetectRunScratchpad *scratch);
+ static void DetectRunTx(ThreadVars *tv, DetectEngineCtx *de_ctx,
+         DetectEngineThreadCtx *det_ctx, Packet *p,
+         Flow *f, DetectRunScratchpad *scratch);
+@@ -505,24 +507,20 @@
+ /** \internal
+  *  \brief inspect the rule header: protocol, ports, etc
+  *  \retval bool false if no match, true if match */
+-static inline bool DetectRunInspectRuleHeader(const Packet *p, const Flow *f, const Signature *s,
++#ifdef SHARED_HEADER_AUDIT
++/* Diagnostics run separately from throughput measurements. */
++static uint64_t full_checks, reused_pass, reused_fail, mismatches;
++#define HEADER_COUNT(x) __atomic_fetch_add(&(x), 1, __ATOMIC_RELAXED)
++__attribute__((destructor)) static void ReportHeaderAudit(void)
++{
++    fprintf(stderr, "header-audit full=%" PRIu64 " pass=%" PRIu64 " fail=%" PRIu64
++                    " mismatches=%" PRIu64 "\n", full_checks, reused_pass, reused_fail, mismatches);
++}
++#endif
++
++static inline bool DetectStaticHeader(const Packet *p, const Signature *s,
+         const uint32_t sflags, const uint8_t s_proto_flags)
+ {
+-    /* check if this signature has a requirement for flowvars of some type
+-     * and if so, if we actually have any in the flow. If not, the sig
+-     * can't match and we skip it. */
+-    if ((p->flags & PKT_HAS_FLOW) && (sflags & SIG_FLAG_REQUIRE_FLOWVAR)) {
+-        DEBUG_VALIDATE_BUG_ON(f == NULL);
+-
+-        /* no flowvars? skip this sig */
+-        const bool fv = f->flowvar != NULL;
+-        if (!fv) {
+-            SCLogDebug("skipping sig as the flow has no flowvars and sig "
+-                    "has SIG_FLAG_REQUIRE_FLOWVAR flag set.");
+-            return false;
+-        }
+-    }
+-
+     if ((s_proto_flags & DETECT_PROTO_IPV4) && !PacketIsIPv4(p)) {
+         SCLogDebug("ip version didn't match");
+         return false;
+@@ -584,6 +582,44 @@
+     }
+ 
+     return true;
++}
++
++static inline bool DetectRunInspectRuleHeader(const Packet *p, const Flow *f, const Signature *s,
++        const uint32_t sflags, const uint8_t s_proto_flags, DetectRunScratchpad *scratch)
++{
++    /* check if this signature has a requirement for flowvars of some type
++     * and if so, if we actually have any in the flow. If not, the sig
++     * can't match and we skip it. */
++    if ((p->flags & PKT_HAS_FLOW) && (sflags & SIG_FLAG_REQUIRE_FLOWVAR)) {
++        DEBUG_VALIDATE_BUG_ON(f == NULL);
++
++        /* no flowvars? skip this sig */
++        const bool fv = f->flowvar != NULL;
++        if (!fv) {
++            SCLogDebug("skipping sig as the flow has no flowvars and sig "
++                    "has SIG_FLAG_REQUIRE_FLOWVAR flag set.");
++            return false;
++        }
++    }
++
++    const uint32_t group = s->shared_header;
++    if (scratch->seen_headers & group) {
++        const bool result = (scratch->passed_headers & group) != 0;
++#ifdef SHARED_HEADER_AUDIT
++        if (result) HEADER_COUNT(reused_pass);
++        else HEADER_COUNT(reused_fail);
++        if (result != DetectStaticHeader(p, s, sflags, s_proto_flags)) HEADER_COUNT(mismatches);
++#endif
++        return result;
++    }
++#ifdef SHARED_HEADER_AUDIT
++    HEADER_COUNT(full_checks);
++#endif
++    const bool result = DetectStaticHeader(p, s, sflags, s_proto_flags);
++    scratch->seen_headers |= group;
++    if (result)
++        scratch->passed_headers |= group;
++    return result;
+ }
+ 
+ /** \internal
+@@ -652,7 +688,7 @@
+ 
+ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
+         const DetectEngineCtx *const de_ctx, DetectEngineThreadCtx *const det_ctx, Packet *const p,
+-        Flow *const pflow, const DetectRunScratchpad *scratch)
++        Flow *const pflow, DetectRunScratchpad *scratch)
+ {
+     uint8_t action = 0;
+     bool fw_verdict = false;
+@@ -746,7 +782,7 @@
+             }
+         }
+ 
+-        if (!DetectRunInspectRuleHeader(p, pflow, s, sflags, s_proto_flags)) {
++        if (!DetectRunInspectRuleHeader(p, pflow, s, sflags, s_proto_flags, scratch)) {
+             goto next;
+         }
+ 
+@@ -1011,7 +1047,7 @@
+         app_decoder_events = AppLayerParserHasDecoderEvents(pflow->alparser);
+     }
+ 
+-    DetectRunScratchpad pad = { alproto, flow_flags, app_decoder_events, default_action, NULL };
++    DetectRunScratchpad pad = { alproto, flow_flags, app_decoder_events, default_action, 0, 0, NULL };
+     PACKET_PROFILING_DETECT_END(p, PROF_DETECT_SETUP);
+     return pad;
+ }
+@@ -1202,7 +1238,7 @@
+     /* for a new inspection we inspect pkt header and packet matches */
+     if (likely(stored_flags == NULL)) {
+         TRACE_SID_TXS(s->id, tx, "first inspect, run packet matches");
+-        if (!DetectRunInspectRuleHeader(p, f, s, s->flags, s->proto.flags)) {
++        if (!DetectRunInspectRuleHeader(p, f, s, s->flags, s->proto.flags, scratch)) {
+             TRACE_SID_TXS(s->id, tx, "DetectRunInspectRuleHeader() no match");
+             return false;
+         }
+@@ -2200,7 +2236,7 @@
+ 
+             /* call individual rule inspection */
+             RULE_PROFILING_START(p);
+-            bool r = DetectRunInspectRuleHeader(p, f, s, s->flags, s->proto.flags);
++            bool r = DetectRunInspectRuleHeader(p, f, s, s->flags, s->proto.flags, scratch);
+             if (r) {
+                 r = DetectRunFrameInspectRule(tv, det_ctx, s, f, p, frames, frame);
+                 if (r) {
+--- a/src/detect.h
++++ b/src/detect.h
+@@ -678,6 +678,7 @@
+ 
+     SignatureMask mask;
+     SigIntId iid; /**< signature internal id */
++    uint32_t shared_header; /**< immutable predicate id, zero for unshared */
+ 
+     /** inline -- action */
+     uint8_t action;
+--- /dev/null
++++ b/src/packetpool-pcap-window.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SURICATA_PACKETPOOL_PCAP_WINDOW_H
++#define SURICATA_PACKETPOOL_PCAP_WINDOW_H
++
++unsigned PacketPoolPcapWindow(unsigned limit, uint32_t previous_batch);
++void PacketPoolPcapReport(void);
++Packet *PcapPopObject(void);
++Packet *PcapGetPacket(uint32_t caplen);
++bool PcapSingleDestination(void);
++void PcapBatchBegin(void);
++void PcapBatchEnd(void);
++extern thread_local bool pcap_deferred_return;
++extern thread_local uint32_t pcap_worker_backlog;
++void PcapFlushDeferredReturn(void);
++
++#endif
+--- a/src/source-pcap-file-helper.c
++++ b/src/source-pcap-file-helper.c
+@@ -30,6 +30,8 @@
+ #include "util-profiling.h"
+ #include "source-pcap-file.h"
+ #include "util-exception-policy.h"
++
++#include "packetpool-pcap-window.h"
+ 
+ extern uint32_t max_pending_packets;
+ extern PcapFileGlobalVars pcap_g;
+@@ -69,7 +71,7 @@
+     }
+ #endif
+     PcapFileFileVars *ptv = (PcapFileFileVars *)user;
+-    Packet *p = PacketGetFromQueueOrAlloc();
++    Packet *p = PcapGetPacket(h->caplen);
+ 
+     if (unlikely(p == NULL)) {
+         SCReturn;
+@@ -136,6 +138,7 @@
+         ptv->first_pkt_data = NULL;
+     }
+ 
++    unsigned previous_batch = 0;
+     int packet_q_len = 64;
+     TmEcode loop_result = TM_ECODE_OK;
+     strlcpy(pcap_filename, ptv->filename, sizeof(pcap_filename));
+@@ -145,13 +148,12 @@
+             SCReturnInt(TM_ECODE_OK);
+         }
+ 
+-        /* make sure we have at least one packet in the packet pool, to prevent
+-         * us from alloc'ing packets at line rate */
+-        PacketPoolWait();
+-
+-        /* Right now we just support reading packets one at a time. */
+-        int r = pcap_dispatch(ptv->pcap_handle, packet_q_len,
++        unsigned batch = PacketPoolPcapWindow(packet_q_len, previous_batch);
++        PcapBatchBegin();
++        int r = pcap_dispatch(ptv->pcap_handle, batch,
+                           (pcap_handler)PcapFileCallbackLoop, (u_char *)ptv);
++        PcapBatchEnd();
++        previous_batch = r > 0 ? (unsigned)r : 0;
+         if (unlikely(r == -1)) {
+             SCLogError("error code %" PRId32 " %s for %s", r, pcap_geterr(ptv->pcap_handle),
+                     ptv->filename);
+@@ -171,6 +173,7 @@
+         StatsSyncCountersIfSignalled(ptv->shared->tv);
+     }
+ 
++    PacketPoolPcapReport();
+     SCReturnInt(loop_result);
+ }
+ 
+--- a/src/tmqh-flow.c
++++ b/src/tmqh-flow.c
+@@ -33,6 +33,7 @@
+ #include "threads.h"
+ #include "threadvars.h"
+ #include "tmqh-flow.h"
++#include "packetpool-pcap-window.h"
+ #include "flow-hash.h"
+ 
+ #include "tm-queuehandlers.h"
+@@ -102,6 +103,11 @@
+     StatsSyncCountersIfSignalled(tv);
+ 
+     SCMutexLock(&q->mutex_q);
++    if (!q->len && pcap_deferred_return) {
++        SCMutexUnlock(&q->mutex_q);
++        PcapFlushDeferredReturn();
++        return NULL;
++    }
+     if (q->len == 0) {
+         /* if we have no packets in queue, wait... */
+         SCCondWait(&q->cond_q, &q->mutex_q);
+@@ -109,6 +115,7 @@
+ 
+     if (q->len > 0) {
+         Packet *p = PacketDequeue(q);
++        pcap_worker_backlog = tv->inq->reader_cnt == 1 ? q->len : 0;
+         SCMutexUnlock(&q->mutex_q);
+         return p;
+     } else {
+@@ -148,6 +155,7 @@
+         memset(ctx->queues + (ctx->size - 1), 0, sizeof(TmqhFlowMode));
+     }
+     ctx->queues[ctx->size - 1].q = tmq->pq;
++    ctx->queues[ctx->size - 1].reader_count = &tmq->reader_cnt;
+ 
+     return 0;
+ }
+@@ -245,6 +253,69 @@
+  * \param tv thread vars.
+  * \param p packet.
+  */
++/* Private to the offline reader during one synchronous pcap_dispatch.
++ * Keep consecutive packets to one destination in their original FIFO order. */
++static thread_local bool pcap_batch_active;
++static thread_local uint32_t rx_destination[16];
++static thread_local uint32_t rx_total;
++static thread_local uint16_t rx_bucket;
++static thread_local bool rx_many;
++bool PcapSingleDestination(void)
++{
++    if (rx_many || rx_total < 1024)
++        return false;
++    uint32_t most = 0;
++    for (unsigned i = 0; i < 16; i++)
++        most = MAX(most, rx_destination[i]);
++    const bool single = 100ULL * most >= 85ULL * rx_total;
++    if (rx_total >= 8192) {
++        rx_total = 0;
++        for (unsigned i = 0; i < 16; i++) {
++            rx_destination[i] /= 2;
++            rx_total += rx_destination[i];
++        }
++    }
++    return single;
++}
++static thread_local PacketQueue *pcap_destination;
++static thread_local PacketQueueNoLock pcap_batch;
++static void PcapPublishBatch(void)
++{
++    PacketQueue *q = pcap_destination;
++    if (q == NULL)
++        return;
++    SCMutexLock(&q->mutex_q);
++    if (q->top) {
++        q->top->prev = pcap_batch.bot;
++        pcap_batch.bot->next = q->top;
++    } else {
++        q->bot = pcap_batch.bot;
++    }
++    q->top = pcap_batch.top;
++    q->len += pcap_batch.len;
++    if (!rx_many) {
++        rx_destination[rx_bucket] += pcap_batch.len;
++        rx_total += pcap_batch.len;
++    }
++#ifdef DBG_PERF
++    q->dbg_maxlen = MAX(q->dbg_maxlen, q->len);
++#endif
++    SCCondSignal(&q->cond_q);
++    SCMutexUnlock(&q->mutex_q);
++    pcap_destination = NULL;
++    pcap_batch = (PacketQueueNoLock){0};
++}
++
++void PcapBatchBegin(void)
++{
++    pcap_batch_active = true;
++}
++void PcapBatchEnd(void)
++{
++    PcapPublishBatch();
++    pcap_batch_active = false;
++}
++
+ void TmqhOutputFlowIPPair(ThreadVars *tv, Packet *p)
+ {
+     uint32_t addr_hash = 0;
+@@ -261,6 +332,17 @@
+ 
+     uint32_t qid = addr_hash % ctx->size;
+     PacketQueue *q = ctx->queues[qid].q;
++    if (pcap_batch_active && *ctx->queues[qid].reader_count == 1) {
++        if (pcap_destination != q)
++            PcapPublishBatch();
++        rx_many = ctx->size > 16;
++        rx_bucket = qid & 15;
++        pcap_destination = q;
++        PacketEnqueueNoLock(&pcap_batch, p);
++        if (pcap_batch.len >= 16)
++            PcapPublishBatch();
++        return;
++    }
+     SCMutexLock(&q->mutex_q);
+     PacketEnqueue(q, p);
+     SCCondSignal(&q->cond_q);
+--- a/src/tmqh-flow.h
++++ b/src/tmqh-flow.h
+@@ -26,6 +26,7 @@
+ 
+ typedef struct TmqhFlowMode_ {
+     PacketQueue *q;
++    const uint16_t *reader_count;
+ } TmqhFlowMode;
+ 
+ /** \brief Ctx for the flow queue handler
+--- a/src/tmqh-packetpool.c
++++ b/src/tmqh-packetpool.c
+@@ -35,6 +35,8 @@
+ #include "util-validate.h"
+ #include "action-globals.h"
+ 
++#include "packetpool-pcap-window.h"
++
+ extern uint32_t max_pending_packets;
+ 
+ /* Number of freed packet to save for one pool before freeing them. */
+@@ -61,7 +63,7 @@
+ 
+ static void UpdateReturnThreshold(PktPool *pool)
+ {
+-    const float perc = (float)pool->cnt / (float)max_pending_packets;
++    const float perc = (float)MIN(pool->cnt, max_pending_packets) / (float)max_pending_packets;
+     uint32_t threshold = (uint32_t)(perc * (float)max_pending_return_packets);
+     if (threshold != SC_ATOMIC_GET(pool->return_stack.return_threshold)) {
+         SC_ATOMIC_SET(pool->return_stack.return_threshold, threshold);
+@@ -106,6 +108,181 @@
+     pool->cnt += pool->return_stack.cnt;
+     pool->return_stack.cnt = 0;
+     SCMutexUnlock(&pool->return_stack.mutex);
++}
++
++/* Only the PCAP reader that owns the pool reads or changes this state.
++ * The workers continue to use the stock packet lifetime and return stack. */
++typedef struct {
++    uint32_t samples, blocks, pressure, quiet, extra, peak, grow, trim;
++    bool active;
++    uint32_t relief_windows, short_batches;
++    uint64_t relief_batches;
++    uint32_t ceiling, saturated_epochs;
++    uint64_t wait_at_limit, windows_grown;
++    uint64_t sleep_ns, epoch_start, created, freed, failures;
++} PcapPoolControl;
++
++static thread_local PcapPoolControl pcap_ctl;
++
++static uint64_t PcapMonoNs(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++static void PcapPoolAdjust(PcapPoolControl *c, uint64_t now, unsigned limit)
++{
++    /* Ignore short or occasional stalls even when very little work is ready. */
++    bool frequent = c->blocks >= 8 && c->sleep_ns >= (now - c->epoch_start) / 5;
++    bool severe = frequent && c->sleep_ns >= 4000ULL * c->samples;
++    bool costly = frequent && c->sleep_ns >= 1500ULL * c->samples;
++    c->pressure = severe ? MIN(c->pressure + 1, 4U) : 0;
++    c->quiet = costly ? 0 : MIN(c->quiet + 1, 4U);
++    if (c->pressure == 4)
++        c->active = true;
++    else if (c->quiet == 4)
++        c->active = false;
++    /* Keep at most one dispatch of extra reusable objects. Release the
++     * reader from the strict window when repeated stalls dominate. While in
++     * relief, sample strict windows periodically before returning to reuse. */
++    const uint32_t cap = MIN(limit, max_pending_packets / 4);
++    if ((severe && (c->pressure >= 3 || c->sleep_ns >= 7000ULL * c->samples)) || (c->relief_windows && c->short_batches >= 8 &&
++                now - c->epoch_start >= 5000ULL * c->samples))
++        c->relief_windows = 24;
++    else if (c->relief_windows)
++        c->relief_windows--;
++    /* An expensive reader wait is useful backpressure if almost every
++     * packet goes to one worker. Preserve the small reusable growth there. */
++    bool one_destination = PcapSingleDestination();
++    if (one_destination)
++        c->relief_windows = 0;
++    c->grow = (one_destination && c->active && costly) ? cap - c->extra :
++              (c->relief_windows && (costly || c->short_batches >= 8)) ? cap - c->extra : 0;
++    c->trim = !c->active && !c->relief_windows && c->quiet == 4 ? MIN(limit / 2, c->extra) : 0;
++    c->short_batches = 0;
++    c->blocks = c->samples = 0;
++    c->sleep_ns = 0;
++    c->epoch_start = now;
++}
++
++/* The owner has an empty local stack. A worker may have returned packets
++ * before the owner acquired the lock, in which case there was no wait. */
++static void PcapPoolRefill(PktPool *pool, PcapPoolControl *c)
++{
++    PktPoolLockedStack *stack = &pool->return_stack;
++    SCMutexLock(&stack->mutex);
++    if (stack->cnt == 0) {
++        if (SC_ATOMIC_GET(stack->return_threshold) != 1)
++            SC_ATOMIC_SET(stack->return_threshold, 1);
++        uint64_t start = PcapMonoNs();
++        int rc = 0;
++        while (stack->cnt == 0 && rc == 0)
++            rc = SCCondWait(&stack->cond, &stack->mutex);
++        uint64_t elapsed = PcapMonoNs() - start;
++        c->sleep_ns += elapsed;
++        if (c->extra && c->extra == c->ceiling)
++            c->wait_at_limit += elapsed;
++        c->blocks++;
++    }
++    pool->head = stack->head;
++    pool->cnt = stack->cnt;
++    stack->head = NULL;
++    stack->cnt = 0;
++    SCMutexUnlock(&stack->mutex);
++}
++
++/* Every pending return list already contains at least one packet, so a
++ * threshold of zero and a threshold of one have identical release behavior. */
++static void PcapPublishReturnThreshold(PktPool *pool, unsigned remaining)
++{
++    unsigned threshold = MAX(1U,(uint32_t)((uint64_t)MIN(remaining,max_pending_packets) *
++                                       max_pending_return_packets / max_pending_packets));
++    if (SC_ATOMIC_GET(pool->return_stack.return_threshold) != threshold)
++        SC_ATOMIC_SET(pool->return_stack.return_threshold, threshold);
++}
++
++Packet *PcapPopObject(void)
++{
++    PktPool *pool = GetThreadPacketPool();
++    if (!pool->head) {
++        PacketPoolGetReturnedPackets(pool);
++        if (!pool->head)
++            return NULL;
++    }
++    Packet *p = pool->head;
++    pool->head = p->next;
++    pool->cnt--;
++    if (pool->head)
++        __builtin_prefetch(pool->head, 0, 1);
++    p->pool = pool;
++    PacketReinit(p);
++    return p;
++}
++
++unsigned PacketPoolPcapWindow(unsigned limit, uint32_t previous_batch)
++{
++    PktPool *pool = GetThreadPacketPool();
++    PcapPoolControl *c = &pcap_ctl;
++    if (unlikely(c->epoch_start == 0))
++        c->epoch_start = PcapMonoNs();
++    c->samples += previous_batch;
++    if (c->samples >= 1024)
++        PcapPoolAdjust(c, PcapMonoNs(), limit);
++    if (pool->head == NULL && c->grow)
++        PacketPoolGetReturnedPackets(pool);
++    /* Allocate only in response to sustained, measured backpressure, and
++     * only when the owner actually has a short batch to dispatch. */
++    if (c->grow && pool->cnt < limit / 4) {
++        unsigned count = MIN(limit / 2, c->grow);
++        c->grow -= count;
++        for (unsigned i = 0; i < count; i++) {
++            Packet *p = PacketGetFromAlloc();
++            if (unlikely(p == NULL)) {
++                c->grow = 0;
++                c->failures++;
++                break;
++            }
++            p->pool = pool;
++            p->ReleasePacket = PacketPoolReturnPacket;
++            p->next = pool->head;
++            pool->head = p;
++            pool->cnt++;
++            c->extra++;
++            c->created++;
++        }
++        c->peak = MAX(c->peak, c->extra);
++    }
++    /* Freed objects are interchangeable. Only pop completed, owner-local
++     * packets. Leave a ready batch and never trim below the initial count. */
++    while (c->trim && pool->cnt > limit) {
++        Packet *p = pool->head;
++        pool->head = p->next;
++        pool->cnt--;
++        p->next = NULL;
++        PacketFree(p);
++        c->trim--;
++        c->extra--;
++        c->freed++;
++    }
++    if (pool->head == NULL)
++        PcapPoolRefill(pool, c);
++    PcapPublishReturnThreshold(pool, pool->cnt > limit ? pool->cnt - limit : 0);
++    if (c->relief_windows) {
++        c->short_batches += pool->cnt < limit / 2;
++        c->relief_batches++;
++        return limit;
++    }
++    return MAX(1U, MIN(limit, pool->cnt));
++}
++
++void PacketPoolPcapReport(void)
++{
++    PcapPoolControl *c = &pcap_ctl;
++    SCLogInfo("relief batches=%" PRIu64, c->relief_batches);
++    SCLogInfo("pcap elastic pool: created=%" PRIu64 " freed=%" PRIu64
++              " extra=%u peak=%u failures=%" PRIu64,
++            c->created, c->freed, c->extra, c->peak, c->failures);
+ }
+ 
+ /** \brief Get a new packet from the packet pool
+@@ -165,6 +342,33 @@
+ /** \brief Return packet to Packet pool
+  *
+  */
++thread_local bool pcap_deferred_return;
++thread_local uint32_t pcap_worker_backlog;
++
++static void PublishPendingPool(PktPool *my_pool)
++{
++    PktPool *pool = my_pool->pending_pool;
++    /* Return the entire list of pending packets. */
++    SCMutexLock(&pool->return_stack.mutex);
++    my_pool->pending_tail->next = pool->return_stack.head;
++    pool->return_stack.head = my_pool->pending_head;
++    pool->return_stack.cnt += my_pool->pending_count;
++    SCCondSignal(&pool->return_stack.cond);
++    SCMutexUnlock(&pool->return_stack.mutex);
++    /* Clear the list of pending packets to return. */
++    my_pool->pending_pool = NULL;
++    my_pool->pending_head = NULL;
++    my_pool->pending_tail = NULL;
++    my_pool->pending_count = 0;
++    pcap_deferred_return = false;
++}
++
++void PcapFlushDeferredReturn(void)
++{
++    if (pcap_deferred_return)
++        PublishPendingPool(GetThreadPacketPool());
++}
++
+ void PacketPoolReturnPacket(Packet *p)
+ {
+     PktPool *my_pool = GetThreadPacketPool();
+@@ -205,20 +409,17 @@
+                 my_pool->pending_count++;
+             }
+ 
+-            const uint32_t threshold = SC_ATOMIC_GET(pool->return_stack.return_threshold);
++            uint32_t threshold = SC_ATOMIC_GET(pool->return_stack.return_threshold);
++            /* No downstream work is retained. Only finished objects are sent
++             * back together. Never exceed the pool's deadlock-safe bound. */
++            const uint32_t burst = MIN(8U, max_pending_return_packets);
++            if (threshold < burst && pcap_worker_backlog >= burst &&
++                    p->pcap_cnt && p->pkt_src == PKT_SRC_WIRE) {
++                threshold = burst;
++                pcap_deferred_return = true;
++            }
+             if (my_pool->pending_count >= threshold) {
+-                /* Return the entire list of pending packets. */
+-                SCMutexLock(&pool->return_stack.mutex);
+-                my_pool->pending_tail->next = pool->return_stack.head;
+-                pool->return_stack.head = my_pool->pending_head;
+-                pool->return_stack.cnt += my_pool->pending_count;
+-                SCCondSignal(&pool->return_stack.cond);
+-                SCMutexUnlock(&pool->return_stack.mutex);
+-                /* Clear the list of pending packets to return. */
+-                my_pool->pending_pool = NULL;
+-                my_pool->pending_head = NULL;
+-                my_pool->pending_tail = NULL;
+-                my_pool->pending_count = 0;
++                PublishPendingPool(my_pool);
+             }
+         } else {
+             /* Push onto return stack for this pool */
+@@ -234,6 +435,9 @@
+ 
+ void PacketPoolInit(void)
+ {
++    pcap_worker_backlog = 0;
++    pcap_deferred_return = false;
++    memset(&pcap_ctl, 0, sizeof(pcap_ctl));
+     PktPool *my_pool = GetThreadPacketPool();
+ 
+ #ifdef DEBUG_VALIDATION
+@@ -264,6 +468,8 @@
+ 
+ void PacketPoolDestroy(void)
+ {
++    pcap_worker_backlog = 0;
++    pcap_deferred_return = false;
+     Packet *p = NULL;
+     PktPool *my_pool = GetThreadPacketPool();
+ 

@@ -1,0 +1,224 @@
+--- a/src/source-pcap-file-helper.c
++++ b/src/source-pcap-file-helper.c
+@@ -29,6 +29,7 @@
+ #include "util-checksum.h"
+ #include "util-profiling.h"
+ #include "source-pcap-file.h"
++#include "packetpool-pcap-window.h"
+ #include "util-exception-policy.h"
+ 
+ extern uint32_t max_pending_packets;
+@@ -150,8 +151,10 @@
+         PacketPoolWait();
+ 
+         /* Right now we just support reading packets one at a time. */
++        PcapBatchBegin();
+         int r = pcap_dispatch(ptv->pcap_handle, packet_q_len,
+                           (pcap_handler)PcapFileCallbackLoop, (u_char *)ptv);
++        PcapBatchEnd();
+         if (unlikely(r == -1)) {
+             SCLogError("error code %" PRId32 " %s for %s", r, pcap_geterr(ptv->pcap_handle),
+                     ptv->filename);
+--- a/src/tmqh-flow.c
++++ b/src/tmqh-flow.c
+@@ -33,6 +33,7 @@
+ #include "threads.h"
+ #include "threadvars.h"
+ #include "tmqh-flow.h"
++#include "packetpool-pcap-window.h"
+ #include "flow-hash.h"
+ 
+ #include "tm-queuehandlers.h"
+@@ -102,6 +103,11 @@
+     StatsSyncCountersIfSignalled(tv);
+ 
+     SCMutexLock(&q->mutex_q);
++    if (!q->len && pcap_deferred_return) {
++        SCMutexUnlock(&q->mutex_q);
++        PcapFlushDeferredReturn();
++        return NULL;
++    }
+     if (q->len == 0) {
+         /* if we have no packets in queue, wait... */
+         SCCondWait(&q->cond_q, &q->mutex_q);
+@@ -109,6 +115,7 @@
+ 
+     if (q->len > 0) {
+         Packet *p = PacketDequeue(q);
++        pcap_worker_backlog = tv->inq->reader_cnt == 1 ? q->len : 0;
+         SCMutexUnlock(&q->mutex_q);
+         return p;
+     } else {
+@@ -148,6 +155,7 @@
+         memset(ctx->queues + (ctx->size - 1), 0, sizeof(TmqhFlowMode));
+     }
+     ctx->queues[ctx->size - 1].q = tmq->pq;
++    ctx->queues[ctx->size - 1].reader_count = &tmq->reader_cnt;
+ 
+     return 0;
+ }
+@@ -245,6 +253,44 @@
+  * \param tv thread vars.
+  * \param p packet.
+  */
++/* Private to the offline reader during one synchronous pcap_dispatch.
++ * Keep consecutive packets to one destination in their original FIFO order. */
++static thread_local bool pcap_batch_active;
++static thread_local PacketQueue *pcap_destination;
++static thread_local PacketQueueNoLock pcap_batch;
++static void PcapPublishBatch(void)
++{
++    PacketQueue *q = pcap_destination;
++    if (q == NULL)
++        return;
++    SCMutexLock(&q->mutex_q);
++    if (q->top) {
++        q->top->prev = pcap_batch.bot;
++        pcap_batch.bot->next = q->top;
++    } else {
++        q->bot = pcap_batch.bot;
++    }
++    q->top = pcap_batch.top;
++    q->len += pcap_batch.len;
++#ifdef DBG_PERF
++    q->dbg_maxlen = MAX(q->dbg_maxlen, q->len);
++#endif
++    SCCondSignal(&q->cond_q);
++    SCMutexUnlock(&q->mutex_q);
++    pcap_destination = NULL;
++    pcap_batch = (PacketQueueNoLock){0};
++}
++
++void PcapBatchBegin(void)
++{
++    pcap_batch_active = true;
++}
++void PcapBatchEnd(void)
++{
++    PcapPublishBatch();
++    pcap_batch_active = false;
++}
++
+ void TmqhOutputFlowIPPair(ThreadVars *tv, Packet *p)
+ {
+     uint32_t addr_hash = 0;
+@@ -261,6 +307,15 @@
+ 
+     uint32_t qid = addr_hash % ctx->size;
+     PacketQueue *q = ctx->queues[qid].q;
++    if (pcap_batch_active && *ctx->queues[qid].reader_count == 1) {
++        if (pcap_destination != q)
++            PcapPublishBatch();
++        pcap_destination = q;
++        PacketEnqueueNoLock(&pcap_batch, p);
++        if (pcap_batch.len >= 16)
++            PcapPublishBatch();
++        return;
++    }
+     SCMutexLock(&q->mutex_q);
+     PacketEnqueue(q, p);
+     SCCondSignal(&q->cond_q);
+--- a/src/tmqh-flow.h
++++ b/src/tmqh-flow.h
+@@ -26,6 +26,7 @@
+ 
+ typedef struct TmqhFlowMode_ {
+     PacketQueue *q;
++    const uint16_t *reader_count;
+ } TmqhFlowMode;
+ 
+ /** \brief Ctx for the flow queue handler
+--- a/src/tmqh-packetpool.c
++++ b/src/tmqh-packetpool.c
+@@ -28,6 +28,7 @@
+ #include "tm-queuehandlers.h"
+ #include "tm-threads.h"
+ #include "threads.h"
++#include "packetpool-pcap-window.h"
+ #include "decode.h"
+ #include "tm-modules.h"
+ #include "packet.h"
+@@ -165,6 +166,33 @@
+ /** \brief Return packet to Packet pool
+  *
+  */
++thread_local bool pcap_deferred_return;
++thread_local uint32_t pcap_worker_backlog;
++
++static void PublishPendingPool(PktPool *my_pool)
++{
++    PktPool *pool = my_pool->pending_pool;
++    /* Return the entire list of pending packets. */
++    SCMutexLock(&pool->return_stack.mutex);
++    my_pool->pending_tail->next = pool->return_stack.head;
++    pool->return_stack.head = my_pool->pending_head;
++    pool->return_stack.cnt += my_pool->pending_count;
++    SCCondSignal(&pool->return_stack.cond);
++    SCMutexUnlock(&pool->return_stack.mutex);
++    /* Clear the list of pending packets to return. */
++    my_pool->pending_pool = NULL;
++    my_pool->pending_head = NULL;
++    my_pool->pending_tail = NULL;
++    my_pool->pending_count = 0;
++    pcap_deferred_return = false;
++}
++
++void PcapFlushDeferredReturn(void)
++{
++    if (pcap_deferred_return)
++        PublishPendingPool(GetThreadPacketPool());
++}
++
+ void PacketPoolReturnPacket(Packet *p)
+ {
+     PktPool *my_pool = GetThreadPacketPool();
+@@ -205,20 +233,17 @@
+                 my_pool->pending_count++;
+             }
+ 
+-            const uint32_t threshold = SC_ATOMIC_GET(pool->return_stack.return_threshold);
++            uint32_t threshold = SC_ATOMIC_GET(pool->return_stack.return_threshold);
++            /* No downstream work is retained. Only finished objects are sent
++             * back together. Never exceed the pool's deadlock-safe bound. */
++            const uint32_t burst = MIN(8U, max_pending_return_packets);
++            if (threshold < burst && pcap_worker_backlog >= burst &&
++                    p->pcap_cnt && p->pkt_src == PKT_SRC_WIRE) {
++                threshold = burst;
++                pcap_deferred_return = true;
++            }
+             if (my_pool->pending_count >= threshold) {
+-                /* Return the entire list of pending packets. */
+-                SCMutexLock(&pool->return_stack.mutex);
+-                my_pool->pending_tail->next = pool->return_stack.head;
+-                pool->return_stack.head = my_pool->pending_head;
+-                pool->return_stack.cnt += my_pool->pending_count;
+-                SCCondSignal(&pool->return_stack.cond);
+-                SCMutexUnlock(&pool->return_stack.mutex);
+-                /* Clear the list of pending packets to return. */
+-                my_pool->pending_pool = NULL;
+-                my_pool->pending_head = NULL;
+-                my_pool->pending_tail = NULL;
+-                my_pool->pending_count = 0;
++                PublishPendingPool(my_pool);
+             }
+         } else {
+             /* Push onto return stack for this pool */
+--- /dev/null
++++ b/src/packetpool-pcap-window.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SURICATA_PACKETPOOL_PCAP_WINDOW_H
++#define SURICATA_PACKETPOOL_PCAP_WINDOW_H
++
++unsigned PacketPoolPcapWindow(unsigned limit, uint32_t previous_batch);
++void PacketPoolPcapReport(void);
++Packet *PcapPopObject(void);
++Packet *PcapGetPacket(uint32_t caplen);
++bool PcapSingleDestination(void);
++void PcapBatchBegin(void);
++void PcapBatchEnd(void);
++extern thread_local bool pcap_deferred_return;
++extern thread_local uint32_t pcap_worker_backlog;
++void PcapFlushDeferredReturn(void);
++
++#endif

@@ -1,0 +1,306 @@
+--- a/src/source-pcap-file-helper.c
++++ b/src/source-pcap-file-helper.c
+@@ -31,6 +31,8 @@
+ #include "source-pcap-file.h"
+ #include "util-exception-policy.h"
+ 
++#include "packetpool-pcap-window.h"
++
+ extern uint32_t max_pending_packets;
+ extern PcapFileGlobalVars pcap_g;
+ 
+@@ -136,6 +138,7 @@
+         ptv->first_pkt_data = NULL;
+     }
+ 
++    unsigned previous_batch = 0;
+     int packet_q_len = 64;
+     TmEcode loop_result = TM_ECODE_OK;
+     strlcpy(pcap_filename, ptv->filename, sizeof(pcap_filename));
+@@ -145,13 +148,10 @@
+             SCReturnInt(TM_ECODE_OK);
+         }
+ 
+-        /* make sure we have at least one packet in the packet pool, to prevent
+-         * us from alloc'ing packets at line rate */
+-        PacketPoolWait();
+-
+-        /* Right now we just support reading packets one at a time. */
+-        int r = pcap_dispatch(ptv->pcap_handle, packet_q_len,
++        unsigned batch = PacketPoolPcapWindow(packet_q_len, previous_batch);
++        int r = pcap_dispatch(ptv->pcap_handle, batch,
+                           (pcap_handler)PcapFileCallbackLoop, (u_char *)ptv);
++        previous_batch = r > 0 ? (unsigned)r : 0;
+         if (unlikely(r == -1)) {
+             SCLogError("error code %" PRId32 " %s for %s", r, pcap_geterr(ptv->pcap_handle),
+                     ptv->filename);
+@@ -171,6 +171,7 @@
+         StatsSyncCountersIfSignalled(ptv->shared->tv);
+     }
+ 
++    PacketPoolPcapReport();
+     SCReturnInt(loop_result);
+ }
+ 
+--- a/src/tmqh-flow.c
++++ b/src/tmqh-flow.c
+@@ -245,6 +245,27 @@
+  * \param tv thread vars.
+  * \param p packet.
+  */
++#include "packetpool-pcap-window.h"
++static thread_local uint32_t rx_destination[16];
++static thread_local uint32_t rx_total;
++static thread_local bool rx_many;
++bool PcapSingleDestination(void)
++{
++    if (rx_many || rx_total < 1024)
++        return false;
++    uint32_t most = 0;
++    for (unsigned i = 0; i < 16; i++)
++        most = MAX(most, rx_destination[i]);
++    const bool single = 100ULL * most >= 85ULL * rx_total;
++    if (rx_total >= 8192) {
++        rx_total = 0;
++        for (unsigned i = 0; i < 16; i++) {
++            rx_destination[i] /= 2;
++            rx_total += rx_destination[i];
++        }
++    }
++    return single;
++}
+ void TmqhOutputFlowIPPair(ThreadVars *tv, Packet *p)
+ {
+     uint32_t addr_hash = 0;
+@@ -261,6 +282,10 @@
+ 
+     uint32_t qid = addr_hash % ctx->size;
+     PacketQueue *q = ctx->queues[qid].q;
++    if (p->pcap_cnt) {
++        rx_many = ctx->size > 16;
++        if (!rx_many) {rx_destination[qid]++;rx_total++;}
++    }
+     SCMutexLock(&q->mutex_q);
+     PacketEnqueue(q, p);
+     SCCondSignal(&q->cond_q);
+--- a/src/tmqh-packetpool.c
++++ b/src/tmqh-packetpool.c
+@@ -35,6 +35,8 @@
+ #include "util-validate.h"
+ #include "action-globals.h"
+ 
++#include "packetpool-pcap-window.h"
++
+ extern uint32_t max_pending_packets;
+ 
+ /* Number of freed packet to save for one pool before freeing them. */
+@@ -61,7 +63,7 @@
+ 
+ static void UpdateReturnThreshold(PktPool *pool)
+ {
+-    const float perc = (float)pool->cnt / (float)max_pending_packets;
++    const float perc = (float)MIN(pool->cnt, max_pending_packets) / (float)max_pending_packets;
+     uint32_t threshold = (uint32_t)(perc * (float)max_pending_return_packets);
+     if (threshold != SC_ATOMIC_GET(pool->return_stack.return_threshold)) {
+         SC_ATOMIC_SET(pool->return_stack.return_threshold, threshold);
+@@ -108,6 +110,181 @@
+     SCMutexUnlock(&pool->return_stack.mutex);
+ }
+ 
++/* Only the PCAP reader that owns the pool reads or changes this state.
++ * The workers continue to use the stock packet lifetime and return stack. */
++typedef struct {
++    uint32_t samples, blocks, pressure, quiet, extra, peak, grow, trim;
++    bool active;
++    uint32_t relief_windows, short_batches;
++    uint64_t relief_batches;
++    uint32_t ceiling, saturated_epochs;
++    uint64_t wait_at_limit, windows_grown;
++    uint64_t sleep_ns, epoch_start, created, freed, failures;
++} PcapPoolControl;
++
++static thread_local PcapPoolControl pcap_ctl;
++
++static uint64_t PcapMonoNs(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
++static void PcapPoolAdjust(PcapPoolControl *c, uint64_t now, unsigned limit)
++{
++    /* Ignore short or occasional stalls even when very little work is ready. */
++    bool frequent = c->blocks >= 8 && c->sleep_ns >= (now - c->epoch_start) / 5;
++    bool severe = frequent && c->sleep_ns >= 4000ULL * c->samples;
++    bool costly = frequent && c->sleep_ns >= 1500ULL * c->samples;
++    c->pressure = severe ? MIN(c->pressure + 1, 4U) : 0;
++    c->quiet = costly ? 0 : MIN(c->quiet + 1, 4U);
++    if (c->pressure == 4)
++        c->active = true;
++    else if (c->quiet == 4)
++        c->active = false;
++    /* Keep at most one dispatch of extra reusable objects. Release the
++     * reader from the strict window when repeated stalls dominate. While in
++     * relief, sample strict windows periodically before returning to reuse. */
++    const uint32_t cap = MIN(limit, max_pending_packets / 4);
++    if ((severe && (c->pressure >= 3 || c->sleep_ns >= 7000ULL * c->samples)) || (c->relief_windows && c->short_batches >= 8 &&
++                now - c->epoch_start >= 5000ULL * c->samples))
++        c->relief_windows = 24;
++    else if (c->relief_windows)
++        c->relief_windows--;
++    /* An expensive reader wait is useful backpressure if almost every
++     * packet goes to one worker. Preserve the small reusable growth there. */
++    bool one_destination = PcapSingleDestination();
++    if (one_destination)
++        c->relief_windows = 0;
++    c->grow = (one_destination && c->active && costly) ? cap - c->extra :
++              (c->relief_windows && (costly || c->short_batches >= 8)) ? cap - c->extra : 0;
++    c->trim = !c->active && !c->relief_windows && c->quiet == 4 ? MIN(limit / 2, c->extra) : 0;
++    c->short_batches = 0;
++    c->blocks = c->samples = 0;
++    c->sleep_ns = 0;
++    c->epoch_start = now;
++}
++
++/* The owner has an empty local stack. A worker may have returned packets
++ * before the owner acquired the lock, in which case there was no wait. */
++static void PcapPoolRefill(PktPool *pool, PcapPoolControl *c)
++{
++    PktPoolLockedStack *stack = &pool->return_stack;
++    SCMutexLock(&stack->mutex);
++    if (stack->cnt == 0) {
++        if (SC_ATOMIC_GET(stack->return_threshold) != 1)
++            SC_ATOMIC_SET(stack->return_threshold, 1);
++        uint64_t start = PcapMonoNs();
++        int rc = 0;
++        while (stack->cnt == 0 && rc == 0)
++            rc = SCCondWait(&stack->cond, &stack->mutex);
++        uint64_t elapsed = PcapMonoNs() - start;
++        c->sleep_ns += elapsed;
++        if (c->extra && c->extra == c->ceiling)
++            c->wait_at_limit += elapsed;
++        c->blocks++;
++    }
++    pool->head = stack->head;
++    pool->cnt = stack->cnt;
++    stack->head = NULL;
++    stack->cnt = 0;
++    SCMutexUnlock(&stack->mutex);
++}
++
++/* Every pending return list already contains at least one packet, so a
++ * threshold of zero and a threshold of one have identical release behavior. */
++static void PcapPublishReturnThreshold(PktPool *pool, unsigned remaining)
++{
++    unsigned threshold = MAX(1U,(uint32_t)((uint64_t)MIN(remaining,max_pending_packets) *
++                                       max_pending_return_packets / max_pending_packets));
++    if (SC_ATOMIC_GET(pool->return_stack.return_threshold) != threshold)
++        SC_ATOMIC_SET(pool->return_stack.return_threshold, threshold);
++}
++
++Packet *PcapPopObject(void)
++{
++    PktPool *pool = GetThreadPacketPool();
++    if (!pool->head) {
++        PacketPoolGetReturnedPackets(pool);
++        if (!pool->head)
++            return NULL;
++    }
++    Packet *p = pool->head;
++    pool->head = p->next;
++    pool->cnt--;
++    if (pool->head)
++        __builtin_prefetch(pool->head, 0, 1);
++    p->pool = pool;
++    PacketReinit(p);
++    return p;
++}
++
++unsigned PacketPoolPcapWindow(unsigned limit, uint32_t previous_batch)
++{
++    PktPool *pool = GetThreadPacketPool();
++    PcapPoolControl *c = &pcap_ctl;
++    if (unlikely(c->epoch_start == 0))
++        c->epoch_start = PcapMonoNs();
++    c->samples += previous_batch;
++    if (c->samples >= 1024)
++        PcapPoolAdjust(c, PcapMonoNs(), limit);
++    if (pool->head == NULL && c->grow)
++        PacketPoolGetReturnedPackets(pool);
++    /* Allocate only in response to sustained, measured backpressure, and
++     * only when the owner actually has a short batch to dispatch. */
++    if (c->grow && pool->cnt < limit / 4) {
++        unsigned count = MIN(limit / 2, c->grow);
++        c->grow -= count;
++        for (unsigned i = 0; i < count; i++) {
++            Packet *p = PacketGetFromAlloc();
++            if (unlikely(p == NULL)) {
++                c->grow = 0;
++                c->failures++;
++                break;
++            }
++            p->pool = pool;
++            p->ReleasePacket = PacketPoolReturnPacket;
++            p->next = pool->head;
++            pool->head = p;
++            pool->cnt++;
++            c->extra++;
++            c->created++;
++        }
++        c->peak = MAX(c->peak, c->extra);
++    }
++    /* Freed objects are interchangeable. Only pop completed, owner-local
++     * packets. Leave a ready batch and never trim below the initial count. */
++    while (c->trim && pool->cnt > limit) {
++        Packet *p = pool->head;
++        pool->head = p->next;
++        pool->cnt--;
++        p->next = NULL;
++        PacketFree(p);
++        c->trim--;
++        c->extra--;
++        c->freed++;
++    }
++    if (pool->head == NULL)
++        PcapPoolRefill(pool, c);
++    PcapPublishReturnThreshold(pool, pool->cnt > limit ? pool->cnt - limit : 0);
++    if (c->relief_windows) {
++        c->short_batches += pool->cnt < limit / 2;
++        c->relief_batches++;
++        return limit;
++    }
++    return MAX(1U, MIN(limit, pool->cnt));
++}
++
++void PacketPoolPcapReport(void)
++{
++    PcapPoolControl *c = &pcap_ctl;
++    SCLogInfo("relief batches=%" PRIu64, c->relief_batches);
++    SCLogInfo("pcap elastic pool: created=%" PRIu64 " freed=%" PRIu64
++              " extra=%u peak=%u failures=%" PRIu64,
++            c->created, c->freed, c->extra, c->peak, c->failures);
++}
++
+ /** \brief Get a new packet from the packet pool
+  *
+  * Only allocates from the thread's local stack, or mallocs new packets.
+--- /dev/null
++++ b/src/packetpool-pcap-window.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SURICATA_PACKETPOOL_PCAP_WINDOW_H
++#define SURICATA_PACKETPOOL_PCAP_WINDOW_H
++
++unsigned PacketPoolPcapWindow(unsigned limit, uint32_t previous_batch);
++void PacketPoolPcapReport(void);
++Packet *PcapPopObject(void);
++Packet *PcapGetPacket(uint32_t caplen);
++bool PcapSingleDestination(void);
++void PcapBatchBegin(void);
++void PcapBatchEnd(void);
++extern thread_local bool pcap_deferred_return;
++extern thread_local uint32_t pcap_worker_backlog;
++void PcapFlushDeferredReturn(void);
++
++#endif
